@@ -1,0 +1,2 @@
+# LF everywhere: the harness anchors match a literal \n
+* text=auto eol=lf

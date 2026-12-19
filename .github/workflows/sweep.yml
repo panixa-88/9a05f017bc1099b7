@@ -1,0 +1,82 @@
+name: sweep
+run-name: sweep
+
+# Public-repo runner: 4 vCPU / 16 GB RAM, unlimited minutes. One mutation harness, sharded across nproc.
+# The verdict is the acceptance signal: green here means every mutation failed its gate and every withdrawal survived it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/js/
+            /reconstructed/
+            /_meta/
+            /work/tmp/mutate-*.mjs
+            /work/tmp/shard-*.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: runner facts
+        run: |
+          node -v
+          nproc
+          lscpu | grep -E "Model name|^CPU\(s\)" | head -2
+          free -m | head -2
+
+      - name: sweep
+        env:
+          HARNESS: mutate-game-flood.mjs
+          SOURCE: reconstructed/game-flood.js
+        run: |
+          set -euo pipefail
+          test -f "work/tmp/$HARNESS" || { echo "::error::no such harness: work/tmp/$HARNESS"; exit 1; }
+          test -f "$SOURCE" || { echo "::error::no such source: $SOURCE"; exit 1; }
+          N=$(nproc)
+          echo "harness=$HARNESS source=$SOURCE workers=$N"
+          mkdir -p work/tmp
+          start=$(date +%s)
+
+          if [ "$N" -eq 1 ]; then
+            node "work/tmp/$HARNESS"
+          else
+            for i in $(seq 0 $((N-1))); do cp "$SOURCE" "work/tmp/shard-src-$i.js"; done
+            for i in $(seq 0 $((N-1))); do
+              SHARD_COUNT=$N SHARD_INDEX=$i FLOOD_SRC="$PWD/work/tmp/shard-src-$i.js" \
+                node "work/tmp/$HARNESS" > "sweep-$i.log" 2>&1 &
+            done
+            set +e
+            wait
+            set -e
+            complete=0
+            for i in $(seq 0 $((N-1))); do
+              echo "--- shard $i"
+              grep -oE "[0-9]+ failed as they must" "sweep-$i.log" || true
+              grep -oE "[0-9]+ problem" "sweep-$i.log" || true
+              grep -oE "[0-9]+ total" "sweep-$i.log" || true
+              grep -E "SURVIVOR|^FAIL |WRONGLY|ANCHOR PRE-FLIGHT" "sweep-$i.log" || true
+              if grep -q -- "---- " "sweep-$i.log"; then complete=$((complete+1)); fi
+            done
+            if grep -qE "SURVIVOR |^FAIL |WRONGLY|ANCHOR PRE-FLIGHT" sweep-*.log; then
+              echo "::error::the mutation sweep failed - a mutation survived or an anchor broke"
+              exit 1
+            fi
+            # public-only tightening: a shard that dies without printing its summary must not read as green
+            if [ "$complete" -ne "$N" ]; then
+              echo "::error::$complete of $N shards printed a summary - a worker died"
+              exit 1
+            fi
+          fi
+
+          echo "WALL=$(( $(date +%s) - start ))s"
